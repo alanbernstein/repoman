@@ -28,30 +28,28 @@ config = {
 
 default_search_path = os.path.expanduser(config['default_search_path'])
 
-def get_git_info(repo_path):
+def get_local_git_info(repo_path):
+    # given:
+    # - local path containing a git repository
+    # create a new internal repo_info dict representation of the repository.
+    # this function should generate as much detail as possible from the local repo.
     """
     Get the remote URL, last commit timestamp, and last commit message for a Git repository.
     """
 
     git_info = {
         'local_path': repo_path,
-        'remote_url': 'None',
-        'remote_canonical': 'None',
-        'last_commit_timestamp': 'None',
-        'last_commit_message': 'None',
+        'remote_url': None,
+        'remote_canonical': None,
+        'last_commit_timestamp': None,
+        'last_commit_message': None,
     }
 
     repo = Repo(repo_path)
     try:
         remote = repo.remote()
         git_info['remote_url'] = remote.url
-        canonical = remote.url
-        canonical = canonical.replace('ssh://git@github.com/', 'github.com/')
-        canonical = canonical.replace('git@github.com:', 'github.com/')
-        canonical = canonical.replace('https://', '')
-        canonical = remove_suffix(canonical, '.git')
-
-        git_info['remote_canonical'] = canonical
+        git_info['remote_canonical'] = canonicalize_remote(remote.url)
     except:
         pass
 
@@ -70,26 +68,55 @@ def get_git_info(repo_path):
     if not diff_summary:
         git_info['diff_summary'] = '(clean)'
     else:
-        
+
         match1 = re.search(r'(?P<files>\d+)\s+files?\s+changed', diff_summary)
         changed = 0
         if match1:
             changed = int(match1.groups()[0])
-            
+
         match2 = re.search(r'(?P<ins>\d+)\s+insertions?\(\+\)', diff_summary)
         insertions = 0
         if match2:
             insertions = int(match2.groups()[0] or 0)
-            
+
         match3 = re.search(r'(?P<del>\d+)\s+deletions?\(-\)', diff_summary)
         deletions = 0
         if match3:
             deletions = int(match3.groups()[0] or 0)
-            
+
         git_info['diff_summary'] = f'{changed}/{insertions}+/{deletions}-'
 
     git_info['num_todos'] = get_todos(repo_path)
 
+    return git_info
+
+
+def canonicalize_remote(url):
+    canonical = url
+    canonical = canonical.replace('ssh://git@github.com/', 'github.com/')
+    canonical = canonical.replace('git@github.com:', 'github.com/')
+    canonical = canonical.replace('https://', '')
+    canonical = remove_suffix(canonical, '.git')
+    return canonical
+
+
+def info_dict_from_remote(remote_repo):
+    # given:
+    # - remote_repo object from github API
+    # translate the API response object to the internal repo_info dict representation.
+    # this means this function should handle fields that are present in both the API response and the internal dict representation
+
+    git_info = {
+        # to match the local info
+        'local_path': None,
+        'local_path_short': None,
+        'remote_url': remote_repo['ssh_url'],
+        'remote_canonical': canonicalize_remote(remote_repo['ssh_url']),
+        'last_commit_timestamp': remote_repo['pushed_at'][:10],
+        'last_commit_message': None,
+        'diff_summary': None,
+        'num_todos': None,
+    }
     return git_info
 
 
@@ -112,7 +139,7 @@ def get_todos(repo_path):
         print(f"Error counting TODOs in {repo_path}: {e}")
     return todo_count
 
-def find_git_repos(search_dir):
+def find_local_git_repos(search_dir):
     """
     Find all directories under the search directory that are Git repositories.
     """
@@ -132,13 +159,13 @@ def remove_suffix(s, suffix):
     return s
 
 
-def _filter_all(git_info):
+def _filter_all(repo_info):
     return True
 
-def _filter_mine(git_info):
-    if config['github_username'] in git_info['remote_url']:
+def _filter_mine(repo_info):
+    if repo_info['remote_url'] is None:
         return True
-    if git_info['remote_url'] is None:
+    if config['github_username'] in repo_info['remote_url']:
         return True
     return False
 
@@ -146,30 +173,50 @@ language_concise_map = {
     'JavaScript': 'js',
     'OpenSCAD': 'scad',
     'POV-Ray SDL': 'povray',
+    'Emacs Lisp': 'elisp',
 }
 
+def add_github_details(repo_info, remote_repo):
+    # given:
+    # - info dict (repo_info)
+    # - remote_repo object from github API
+    # add a few interesting details from github API response to the info dict.
+    # this means this function should only handle fields that are only available from the github API
+    details_str = '(no public remote)'
+    if remote_repo:
+        repo_info['homepage'] = remote_repo['homepage']
+        repo_info['fork'] = remote_repo['fork']
+
+        language_str = language_concise_map.get(remote_repo['language'], remote_repo['language'])
+        private_str = 'private' if remote_repo['private'] else 'public'
+        owner_str = 'mine' if remote_repo['owner']['login'] == config['github_username'] else 'other'
+        details_str = '%s/%s/%s' % (language_str, private_str, owner_str)
+        repo_info['lang'] = language_str
+        repo_info['private'] = private_str
+        repo_info['owner_str'] = owner_str
+    repo_info['details_str'] = details_str
+
+    return repo_info
+
 # @iex
-def list_local_repos(search_dir=".", filterfunc=None):
+def list_repos(search_dir=".", filterfunc=None):
     """
     Main function to find Git repositories and print their info.
     """
-
-    max_msg_len = 100 # TODO check terminal width
-    
     filterfunc = filterfunc or _filter_all
 
     # TODO: print in a table
     # TODO: web frontend for table view
 
-    git_repos = find_git_repos(search_dir)
+    local_git_repos = find_local_git_repos(search_dir)
 
-    if not git_repos:
+    if not local_git_repos:
         print(f"No Git repositories found in {search_dir}")
         return
 
-    infos = [get_git_info(repo_path) for repo_path in git_repos]
-    filtered_infos = [info for info in infos if filterfunc(info)]
-    filtered_infos.sort(key=lambda x: x['last_commit_timestamp'])
+    local_infos = [get_local_git_info(repo_path) for repo_path in local_git_repos]
+    # here can go a filtering step in case there are local repos we don't want to match with remotes
+    infos = local_infos
 
     remote_repos = get_github_repos_from_api(config['github_username'])
     remote_map = {f"github.com/{rr['full_name']}": rr for rr in remote_repos}
@@ -178,34 +225,40 @@ def list_local_repos(search_dir=".", filterfunc=None):
     remotes_that_are_local = [v for k,v in remote_map.items() if k in local_canonicals]
     remotes_that_are_not_local = [v for k,v in remote_map.items() if k not in local_canonicals]
 
-    print('%d/%d repos in %s (filterfunc=%s)' % (len(filtered_infos), len(git_repos), search_dir, filterfunc.__name__))
-    print('%d/%d repos on github have local copies' % (len(remotes_that_are_local), len(remote_repos)))
+    # add github-api details to local repo dicts
+    for n, repo_info in enumerate(infos):
+        repo_info['local_path_short'] = None
+        if repo_info['local_path']:
+            repo_info['local_path_short'] = repo_info['local_path'][len(search_dir)+1:]
 
-    # for r in remotes_that_are_not_local:
-    #     print('%5s %s' % (r['fork'], r['full_name']))
-    #     if r['fork']:
-    #         from pprint import pprint
-    #         pprint(r)
+        remote_url = repo_info['remote_canonical']
+        remote_repo = remote_map.get(remote_url, None)
+        repo_info = add_github_details(repo_info, remote_repo)
 
+    # create repo dicts from github-api objects
+    for n, repo in enumerate(remotes_that_are_not_local):
+        info = info_dict_from_remote(repo)
+        info = add_github_details(info, repo)
+        infos.append(info)
+
+    filtered_infos = [info for info in infos if filterfunc(info)]
+    filtered_infos.sort(key=lambda x: x['last_commit_timestamp'])
+
+    print('%d/%d repos in %s (filterfunc=%s)' % (len(filtered_infos), len(infos), search_dir, filterfunc.__name__))
+    print('%d/%d public github repos have local copies' % (len(remotes_that_are_local), len(remote_repos)))
+
+    return filtered_infos
+
+def print_repos_basic(repo_infos):
+    max_msg_len = 100 # TODO check terminal width
     print('idx  %10s %12s %4s %20s %-50s %-60s   %s' % ('date', 'status', 'todo', 'details', 'local', 'remote', 'last commit message'))
     print('-'*100)
-    for n, git_info in enumerate(filtered_infos):
-        path_short = git_info['local_path'][len(search_dir)+1:]
-        date_short = git_info['last_commit_timestamp'][0:10]
-
-        remote_url = git_info['remote_canonical']
-        remote_repo = remote_map.get(remote_url, None)
-        details_str = '(no remote)'
-        if remote_repo:
-            language_str = language_concise_map.get(remote_repo['language'], remote_repo['language'])
-            private_str = 'private' if remote_repo['private'] else 'public'
-            owner_str = 'mine' if remote_repo['owner']['login'] == config['github_username'] else 'other'
-            details_str = '%s/%s/%s' % (language_str, private_str, owner_str)
-
-        msg = git_info['last_commit_message']
-        if len(msg) > max_msg_len:
+    for n, r in enumerate(repo_infos):
+        msg = r['last_commit_message']
+        if msg and len(msg) > max_msg_len:
             msg = msg[:max_msg_len] + '...'
-        print('%3d. %s %12s %4s %20s %-50s %-60s   %s' % (n, date_short, git_info['diff_summary'], git_info['num_todos'], details_str, path_short, remote_url, msg))
+        print('%3d. %s %12s %4s %20s %-50s %-60s   %s' % (n, r['last_commit_timestamp'], r['diff_summary'], r['num_todos'], r['details_str'], r['local_path_short'], r['remote_canonical'], msg))
+
 
 def get_github_repos_from_api(username):
     """
@@ -214,7 +267,7 @@ def get_github_repos_from_api(username):
     url = f"https://api.github.com/users/{username}/repos"
     repos = []
     page = 1
-    # TODO: list number of issues    
+    # TODO: list number of issues
 
     while True:
         # Send a GET request to the GitHub API for the given user and page
@@ -240,7 +293,6 @@ def get_github_repos_from_api(username):
 def list_github_repos():
     # TODO refresh cache on timer
     # TODO get private repos
-    # TODO figure out what the corresponding local dir is
 
     refresh = False
 
@@ -298,9 +350,15 @@ def main():
     if search_directory == 'github':
         list_github_repos()
     else:
+        # view ideas:
+        # - local and not remote (stuff i'm tracking but haven't uploaded - could exist as a private github repo)
+        # - local and not mine (misc stuff cloned locally)
+        # - remote and not local (stuff i've forked but haven't cloned)
+        # - remote and not mine (stuff i've forked)
         # filterfunc = _filter_all
         filterfunc = _filter_mine
-        list_local_repos(search_directory, filterfunc)
+        repos = list_repos(search_directory, filterfunc)
+        print_repos_basic(repos)
 
 
 if __name__ == '__main__':
