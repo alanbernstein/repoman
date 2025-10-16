@@ -1,0 +1,1 @@
+CLI manager of repositories, both local and remote. A simple tool to view repo/project status at a high level.
